@@ -40,12 +40,28 @@ and `GET /api/cities/<slug>`. Hours and fees were checked in November 2026 and a
 Jaipur and Shillong safety zones are illustrative, like Bhopal's.
 
 ## When a phone goes silent
-While tracking is on, the app sends a location at least every 30 s (with the battery level when the browser reports it).
+While tracking is on, the app sends a location or a "still here" ping at least every 30 s (with the battery level when the browser reports it).
 `backend/watchdog.py` checks every 30 s: after 3 min of silence the operator dashboard shows the traveller as "no signal";
 after 5 min an incident opens if the last location was risky (inside a flagged zone, at night, or at MODERATE/HIGH risk;
 severity HIGH), otherwise after 10 min (MEDIUM). A battery at or below 10% is flagged as the likely cause. The incident closes
 itself when locations arrive again. Pressing "Stop tracking" first never raises an alert. Timings are env vars:
 `SIGNAL_LOST_S`, `SIGNAL_ALERT_RISKY_S`, `SIGNAL_ALERT_S`, `SIGNAL_LOW_BATTERY`, `WATCHDOG_INTERVAL_S` (0 disables).
+
+**Locked phones.** A browser can't track a locked phone, so the page keeps the screen on while tracking (Screen Wake
+Lock API, where the browser supports it). A phone standing still sends a "still here" ping every 30 s
+(`POST /api/travellers/me/ping`). When the page goes to the background (screen locked, another app opened) it says so first,
+so operators and family see "in background" rather than "no signal", and the alert waits 15 min in a risky place or
+30 min elsewhere (`SIGNAL_BG_ALERT_RISKY_S`, `SIGNAL_BG_ALERT_S`). Opening the page again clears it.
+
+## Check-in timer
+GPS can't follow a phone that is dead, smashed, taken or switched off. A check-in doesn't need the phone: the traveller
+says where they're going and when they'll be back ("Laitlum trek, back at the hotel by 7 pm"). If they haven't tapped
+**I'm safe** by then plus `CHECKIN_GRACE_S` (default 120 s), `backend/checkins.py` opens a HIGH `CHECKIN_MISSED`
+incident with the plan, the last location, whether the phone is live, locked or silent, and the battery. It works with
+tracking off. Tapping I'm safe, adding time or cancelling closes the incident. Only that tap counts: a phone still sending
+its location doesn't, because someone else could be holding it. Family see the check-in time on the share page.
+Endpoints: `POST /api/travellers/me/checkin {minutes, note}`, `POST .../checkin/safe`, `POST .../checkin/extend {minutes}`,
+`DELETE .../checkin`.
 
 ## Cleaner GPS
 * **Smoothing:** phone fixes come with an accuracy radius. `backend/gps.py` blends each fix with the previous estimate

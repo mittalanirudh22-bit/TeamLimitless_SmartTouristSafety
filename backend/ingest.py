@@ -51,14 +51,21 @@ def process_batch(entries):
                  for e in live if not e.get('heartbeat')]
         results = scoring.assess_batch(db, items)
         # Any request from the phone proves it is alive, even a fix too vague to use: record when the server heard it.
-        seen = {}
+        seen, battery = {}, {}
         for e in live:
             t = scoring.as_utc(datetime.fromisoformat(e.get('seen') or e['ts']))
-            seen[e['tid']] = max(seen.get(e['tid'], t), t)
-        for tid, t in seen.items():
+            if e['tid'] not in seen or t >= seen[e['tid']][0]:
+                seen[e['tid']] = (t, e)
+            if e.get('battery') is not None and (e['tid'] not in battery or t >= battery[e['tid']][0]):
+                battery[e['tid']] = (t, e['battery'])
+        for tid, (t, e) in seen.items():
             st = db.get(m.TouristState, tid) or m.TouristState(tourist_id=tid)
-            if st.last_seen_at is None or scoring.as_utc(st.last_seen_at) < t:
+            if st.last_seen_at is None or scoring.as_utc(st.last_seen_at) <= t:
                 st.last_seen_at = t
+                # "Going to the background" (screen locked, app switched) is remembered until the phone speaks again.
+                st.background_at = t if e.get('background') else None
+            if tid in battery:
+                st.battery = battery[tid][1]
             db.add(st)
         for it, res in zip(items, results):
             if res.get('risk_level') == 'HIGH':

@@ -8,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from ml.risk_engine import calculate_risk
-from . import guide, ingest, ledger, models as m, retention, scoring, share, simulation, triage, watchdog
+from . import checkins, guide, ingest, ledger, models as m, retention, scoring, share, simulation, triage, watchdog
 from . import database
 from .database import ROOT, SessionLocal, engine, ensure_indexes, get_db
 from .seed import seed_all, DEMO
@@ -166,6 +166,7 @@ def tourists(limit: int = 500, since: datetime | None = None, city: str | None =
     ids = [t.tourist_id for t in rows]
     states = {s.tourist_id: s for s in db.query(m.TouristState).filter(m.TouristState.tourist_id.in_(ids))}
     regs = {r.tourist_id: r for r in db.query(m.Registration).filter(m.Registration.tourist_id.in_(ids))}
+    timers = {c.tourist_id: c for c in db.query(m.CheckIn).filter(m.CheckIn.tourist_id.in_(ids), m.CheckIn.closed_at.is_(None))}
     out, now = [], datetime.now(timezone.utc)
     for t in rows:
         st, reg = states.get(t.tourist_id), regs.get(t.tourist_id)
@@ -176,7 +177,8 @@ def tourists(limit: int = 500, since: datetime | None = None, city: str | None =
                         speed_kmh=st.speed_kmh if st else None, trail=(st.trail or []) if st else [],
                         risk_score=st.risk_score if st else None, risk_level=st.risk_level if st else None,
                         factors=st.factors if st else None, updated_at=iso(st.updated_at) if st else None,
-                        last_seen_s=watchdog.silent_for(st, now), signal=watchdog.signal(st, t.status, now)))
+                        last_seen_s=watchdog.silent_for(st, now), signal=watchdog.signal(st, t.status, now),
+                        battery=watchdog.battery(st), checkin=checkins.out(timers.get(t.tourist_id), now)))
     return out
 
 

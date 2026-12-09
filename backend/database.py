@@ -79,7 +79,8 @@ INDEXES = [
 
 # Columns added after first release. create_all() makes new tables but never alters existing ones.
 COLUMNS = [('tourist_state', 'last_seen_at', 'TIMESTAMP WITH TIME ZONE'),
-           ('incidents', 'category', 'VARCHAR(20)'), ('incidents', 'message', 'TEXT')]
+           ('incidents', 'category', 'VARCHAR(20)'), ('incidents', 'message', 'TEXT'),
+           ('tourist_state', 'battery', 'INTEGER'), ('tourist_state', 'background_at', 'TIMESTAMP WITH TIME ZONE')]
 
 
 def ensure_columns():

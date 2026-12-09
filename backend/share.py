@@ -3,7 +3,7 @@ import hashlib
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from . import models as m, watchdog
+from . import checkins, models as m, watchdog
 from .database import get_db
 from .service import iso
 from .scoring import as_utc
@@ -31,4 +31,5 @@ def shared_view(token: str, db: Session = Depends(get_db)):
                 updated_at=iso(watchdog.last_heard(st)) if st else None, last_seen_s=watchdog.silent_for(st, now),
                 signal=watchdog.signal(st, t.status, now), sos=('SOS' in open_types), open_alerts=open_types,
                 destination=dict(latitude=t.dest_lat, longitude=t.dest_lon) if t.dest_lat is not None else None,
+                battery=watchdog.battery(st), checkin=checkins.out(checkins.active(db, t.tourist_id), now),
                 expires_at=iso(link.expires_at))
