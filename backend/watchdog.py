@@ -2,7 +2,7 @@
 
 The server only scores a traveller when a location arrives, so a phone that is switched off, runs out of battery or loses
 signal would otherwise stay frozen on the map at its last (often LOW) risk level. While tracking is on, the app sends a
-location at least every 30 seconds, so a long silence means something is wrong. Pressing "Stop tracking" first is the
+location or a "still here" ping at least every 30 seconds, so a long silence means something is wrong. Pressing "Stop tracking" first is the
 normal way to go offline and never raises an alert.
 
 Escalation, per traveller with tracking on:
@@ -12,6 +12,10 @@ Escalation, per traveller with tracking on:
   * ALERT_S of silence            -> SIGNAL_LOST incident in every other case (severity MEDIUM)
 A dead battery (last reported at or below LOW_BATTERY %) is still alerted, but marked as the likely cause.
 The incident closes itself when locations start arriving again.
+
+A browser cannot track a locked phone. When the page goes to the background (screen locked, another app opened) it
+says so first, and the traveller is shown as "in background" rather than "no signal". That is ordinary, so the alert
+waits longer (BG_ALERT_RISKY_S / BG_ALERT_S); a check-in timer (checkins.py) covers planned risky trips meanwhile.
 """
 import logging, os, threading
 from datetime import datetime, timezone
@@ -26,6 +30,8 @@ SIGNAL_LOST_S = int(os.getenv('SIGNAL_LOST_S', '180'))
 ALERT_RISKY_S = int(os.getenv('SIGNAL_ALERT_RISKY_S', '300'))
 ALERT_S = int(os.getenv('SIGNAL_ALERT_S', '600'))
 LOW_BATTERY = int(os.getenv('SIGNAL_LOW_BATTERY', '10'))
+BG_ALERT_RISKY_S = int(os.getenv('SIGNAL_BG_ALERT_RISKY_S', '900'))
+BG_ALERT_S = int(os.getenv('SIGNAL_BG_ALERT_S', '1800'))
 INTERVAL = int(os.getenv('WATCHDOG_INTERVAL_S', '30'))  # 0 disables the background thread
 
 
@@ -40,12 +46,30 @@ def silent_for(state, now):
     return None if last is None else max(0.0, (now - last).total_seconds())
 
 
+def in_background(state):
+    """The phone's last message said Safe Tour was going to the background (screen locked or another app opened)."""
+    return bool(state is not None and getattr(state, 'background_at', None))
+
+
+def battery(state):
+    if state is None:
+        return None
+    b = getattr(state, 'battery', None)
+    return b if b is not None else (state.recent or [{}])[-1].get('battery')
+
+
 def signal(state, status, now):
-    """'LIVE', 'LOST' or None (not tracking / no fix yet), for dashboards."""
+    """'LIVE', 'BACKGROUND', 'LOST' or None (not tracking / no fix yet), for dashboards."""
     s = silent_for(state, now)
     if status != 'TRACKING' or s is None:
         return None
+    if in_background(state):
+        return 'BACKGROUND' if s < BG_ALERT_S else 'LOST'
     return 'LOST' if s >= SIGNAL_LOST_S else 'LIVE'
+
+
+def ago(seconds):
+    return f'{int(seconds // 60)} min' if seconds >= 60 else f'{int(seconds)} s'
 
 
 def _tz(slug):
@@ -84,18 +108,21 @@ def check(db, now=None):
         if t.tourist_id in already:
             continue
         silent = silent_for(st, now)
-        if silent is None or silent < min(ALERT_RISKY_S, ALERT_S) or st.latitude is None:
+        bg = in_background(st)
+        risky_s, calm_s = (BG_ALERT_RISKY_S, BG_ALERT_S) if bg else (ALERT_RISKY_S, ALERT_S)
+        if silent is None or silent < min(risky_s, calm_s) or st.latitude is None:
             continue
         why = _risky(db, t, st)
-        if silent < (ALERT_RISKY_S if why else ALERT_S):
+        if silent < (risky_s if why else calm_s):
             continue
-        battery = (st.recent or [{}])[-1].get('battery')
+        batt = battery(st)
         seen = last_heard(st).astimezone(_tz(t.location_slug)).strftime('%H:%M')
-        took = f'{int(silent // 60)} min' if silent >= 60 else f'{int(silent)} s'
-        parts = [f'No signal for {took}', f'Last location {st.latitude:.5f}, {st.longitude:.5f} at {seen}' + (f', {why}' if why else '')]
-        if battery is not None:
-            parts.append(f'Battery {battery}%' + (', likely a dead phone: call the traveller, then their emergency contact' if battery <= LOW_BATTERY else ''))
-        severity = 'HIGH' if why and (battery is None or battery > LOW_BATTERY) else 'MEDIUM'
+        first = (f'Safe Tour went to the background {ago(silent)} ago (phone locked or another app opened) and has not been reopened'
+                 if bg else f'No signal for {ago(silent)}')
+        parts = [first, f'Last location {st.latitude:.5f}, {st.longitude:.5f} at {seen}' + (f', {why}' if why else '')]
+        if batt is not None:
+            parts.append(f'Battery {batt}%' + (', likely a dead phone: call the traveller, then their emergency contact' if batt <= LOW_BATTERY else ''))
+        severity = 'HIGH' if why and (batt is None or batt > LOW_BATTERY) else 'MEDIUM'
         inc = open_incident(db, t.tourist_id, 'SIGNAL_LOST', severity, st.latitude, st.longitude, '. '.join(parts) + '.')
         opened.append(dict(tourist_id=t.tourist_id, severity=inc.severity, description=inc.description))
     finish(db)
@@ -114,19 +141,22 @@ def resolve_returned(db, tourist_ids):
 
 
 def _run_once():
+    from . import checkins
     with SessionLocal() as db:
         if db.bind.dialect.name == 'postgresql':  # one watchdog at a time across all web processes
             if not db.execute(text('SELECT pg_try_advisory_lock(7003)')).scalar():
                 return
             try:
-                opened = check(db)
+                opened, missed = check(db), checkins.check(db)
             finally:
                 db.execute(text('SELECT pg_advisory_unlock(7003)'))
                 db.commit()
         else:
-            opened = check(db)
+            opened, missed = check(db), checkins.check(db)
     for o in opened:
         log.warning('signal lost: %s', o)
+    for o in missed:
+        log.warning('missed check-in: %s', o)
 
 
 def start():

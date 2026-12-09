@@ -171,3 +171,20 @@ class TouristState(Base):
     trail = Column(JSON)   # last ~40 [lat, lon] points, oldest first
     recent = Column(JSON)  # last 3 fixes with derived features, oldest first
     last_seen_at = Column(DateTime(timezone=True))  # server time of the last request from the phone, even a weak fix
+    battery = Column(Integer)  # last battery % the phone reported, from a fix or a still-here ping
+    background_at = Column(DateTime(timezone=True))  # set when the phone's last message was "app going to the background"
+
+
+class CheckIn(Base):
+    """"I'll be back at the hotel by 7 pm." If the traveller has not tapped "I'm safe" by then (plus a short grace
+    period), the safety team is alerted. It runs on the server, so it still works if the phone dies or is taken."""
+    __tablename__ = 'checkins'
+    id = Column(PK, primary_key=True, autoincrement=True)
+    tourist_id = Column(String, ForeignKey('tourists.tourist_id'), index=True)
+    note = Column(String)  # where they're going, in their words
+    due_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=now)
+    closed_at = Column(DateTime(timezone=True))
+    closed_how = Column(String)  # safe, cancelled, replaced
+    alerted_at = Column(DateTime(timezone=True))
+    incident_id = Column(BigInteger().with_variant(Integer, 'sqlite'))

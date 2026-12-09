@@ -327,3 +327,19 @@ button.listening { background: var(--signal); border-color: var(--signal); }
 .cat { margin-left: 6px; font-size: 11px; padding: 1px 6px; border-radius: 99px; background: var(--marigold-soft); color: var(--fg); }
 .cat-medical, .cat-harassment, .cat-accident { background: var(--signal-soft); color: var(--signal); }
 td.desc { white-space: normal; min-width: 280px; }
+
+/* Check-in timer */
+.checkin { margin: 16px 0; display: flex; flex-direction: column; gap: 10px; }
+.checkin h2 { margin-bottom: 0; }
+.checkin-when-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+.checkin-due { font-size: 20px; margin: 0; line-height: 1.35; }
+.checkin-note { display: block; font-size: 15px; color: var(--muted); }
+.checkin-left { margin: 0; font-size: 17px; }
+.checkin-late { border-left: 6px solid var(--marigold); background: var(--marigold-soft); }
+.checkin-alerted { border-left: 6px solid var(--signal); background: var(--signal-soft); }
+.checkin-alerted .checkin-left { color: var(--signal); font-weight: 600; }
+button.safe { background: var(--leaf); border-color: var(--leaf); font-size: 17px; padding: 10px 22px; }
+button.safe:hover { background: #176F47; }
+.share-background { background: var(--line); }
+.share-plan { background: var(--card); border: 1px solid var(--line); font-size: 16px; margin-top: 8px; }
+.share-page .share-status + .share-status { margin-top: 8px; }

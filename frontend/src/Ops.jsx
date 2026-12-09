@@ -4,6 +4,10 @@ import {COLORS,request} from './api.js';
 import {cached,useCities} from './lib.js';
 
 const TK='limitless_ops_token';
+const KIND={SOS:'SOS',SIGNAL_LOST:'No signal',HIGH_RISK:'High risk',CHECKIN_MISSED:'Missed check-in'};
+const BG='#8A6A12';
+const clock=d=>new Date(d).toLocaleTimeString('en-IN',{hour:'numeric',minute:'2-digit'});
+const pillOf=x=>x.signal==='LOST'?['NO SIGNAL','#6b7385']:x.signal==='BACKGROUND'?['IN BACKGROUND',BG]:[x.risk_level||'—',COLORS[x.risk_level]||'#888'];
 const getTok=()=>{try{return sessionStorage.getItem(TK)||''}catch{return ''}};
 
 function Factors({f}){
@@ -47,8 +51,9 @@ export default function Ops(){
  useEffect(()=>{const c=city||'bhopal';request('/api/geofences?city='+c).then(setF).catch(()=>{});
   cached('/api/cities/'+c).then(g=>setView({center:g.center,zoom:g.zoom})).catch(()=>{})},[city]);
  useEffect(()=>{
-  if(!running||need)return;
-  const id=setInterval(async()=>{try{await call('/api/simulate/step',{method:'POST'});await refresh()}catch(e){if(e.status!==401)setErr('API unreachable')}},2000);
+  if(need)return;
+  // Demo tourists paused: keep watching real travellers and incidents, just don't move the synthetic ones.
+  const id=setInterval(async()=>{try{if(running)await call('/api/simulate/step',{method:'POST'});await refresh()}catch(e){if(e.status!==401)setErr('API unreachable')}},running?2000:3000);
   return()=>clearInterval(id);
  },[running,need,call,refresh]);
  if(need)return <Login bad={bad} onSubmit={v=>{try{sessionStorage.setItem(TK,v)}catch{}setTok(v);setBad(false)}}/>;
@@ -62,19 +67,23 @@ export default function Ops(){
   {err&&<div className="err">{err}</div>}
   <div className="grid">
    <section className="card wide"><h2>Live map <small>{real.length} registered traveller(s) · demo tourists replay synthetic trajectories</small></h2>
-    <MapView fences={fences} center={view.center} zoom={view.zoom} points={tourists.map(x=>({id:x.tourist_id,lat:x.latitude,lon:x.longitude,color:x.signal==='LOST'?'#6b7385':COLORS[x.risk_level]||'#888',
+    <MapView fences={fences} center={view.center} zoom={view.zoom} points={tourists.map(x=>({id:x.tourist_id,lat:x.latitude,lon:x.longitude,color:pillOf(x)[1],
      radius:x.tourist_id===sel?11:8,label:`${x.name}: ${x.risk_level||'—'} (${x.risk_score??'-'})`,trail:x.trail,onClick:()=>setSel(x.tourist_id)}))}/></section>
    <section className="card"><h2>Tourists</h2>
     <div className="tlist">{tourists.map(x=><div key={x.tourist_id} className={`trow ${x.tourist_id===sel?'on':''}`} onClick={()=>setSel(x.tourist_id)}>
-     <span>{x.name}{x.registered&&<small> · {x.status}</small>}{x.signal==='LOST'&&<small className="lost"> · no signal {Math.round(x.last_seen_s/60)} min</small>}</span><span className="pill" style={{background:x.signal==='LOST'?'#6b7385':COLORS[x.risk_level]||'#888'}}>{x.signal==='LOST'?'NO SIGNAL':x.risk_level||'—'}</span><b>{x.risk_score??'-'}</b></div>)}</div>
+     <span>{x.name}{x.registered&&<small> · {x.status}</small>}{x.signal==='LOST'&&<small className="lost"> · no signal {Math.round(x.last_seen_s/60)} min</small>}
+      {x.signal==='BACKGROUND'&&<small> · app in background {Math.round(x.last_seen_s/60)} min</small>}
+      {x.checkin&&<small className={x.checkin.alerted?'lost':''}> · check-in {clock(x.checkin.due_at)}</small>}</span><span className="pill" style={{background:pillOf(x)[1]}}>{pillOf(x)[0]}</span><b>{x.risk_score??'-'}</b></div>)}</div>
     {t&&<><h3>{t.name} — risk factors</h3>
-     {t.blockchain_id&&<p className="muted small">ID {t.blockchain_id}<br/>Emergency: {t.emergency_name} {t.emergency_phone}</p>}
+     {t.blockchain_id&&<p className="muted small">ID {t.blockchain_id}<br/>Emergency: {t.emergency_name} {t.emergency_phone}
+      {t.battery!=null&&<><br/>Battery {t.battery}%</>}
+      {t.checkin&&<><br/>Check-in by {clock(t.checkin.due_at)}{t.checkin.note&&`: ${t.checkin.note}`}{t.checkin.alerted?' (missed)':t.checkin.overdue?' (late)':''}</>}</p>}
      <Factors f={t.factors}/></>}
    </section>
    <section className="card full"><h2>Incidents <small>{incidents.filter(i=>i.status!=='RESOLVED').length} active</small></h2>
     {incidents.length===0?<p className="muted">No incidents.</p>:
     <table><thead><tr><th>#</th><th>Tourist</th><th>Type</th><th>Severity</th><th>Status</th><th>Details</th><th/></tr></thead><tbody>
-     {incidents.map(i=><tr key={i.id}><td>{i.id}</td><td>{i.tourist_id}</td><td>{i.incident_type}{i.category&&<span className={`cat cat-${i.category}`}>{i.category}</span>}</td><td>{i.severity}</td><td>{i.status}</td><td className="desc">{i.description}{i.message&&i.message.includes('\n')&&<small> ({i.message.split('\n').length} messages)</small>}</td>
+     {incidents.map(i=><tr key={i.id}><td>{i.id}</td><td>{i.tourist_id}</td><td>{KIND[i.incident_type]||i.incident_type}{i.category&&<span className={`cat cat-${i.category}`}>{i.category}</span>}</td><td>{i.severity}</td><td>{i.status}</td><td className="desc">{i.description}{i.message&&i.message.includes('\n')&&<small> ({i.message.split('\n').length} messages)</small>}</td>
       <td className="acts">{i.status==='OPEN'&&<button onClick={()=>setStatus(i.id,'ACKNOWLEDGED')}>Acknowledge</button>}
        {i.status!=='RESOLVED'&&<button onClick={()=>setStatus(i.id,'RESOLVED')}>Resolve</button>}</td></tr>)}
     </tbody></table>}

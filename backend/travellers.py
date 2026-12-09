@@ -4,7 +4,8 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
-from . import guide, ingest, ledger, models as m, scoring, triage
+from typing import Literal
+from . import checkins, guide, ingest, ledger, models as m, scoring, triage
 from .database import get_db
 from .service import audit, finish, incident_out, iso, open_incident, process_fix, queue_block
 
@@ -53,6 +54,20 @@ class ShareIn(BaseModel):
     hours: int = Field(24, ge=1, le=72)
 
 
+class PingIn(BaseModel):
+    battery: int | None = Field(None, ge=0, le=100)
+    state: Literal['foreground', 'background'] = 'foreground'  # background: screen locked or another app opened
+
+
+class CheckInIn(BaseModel):
+    minutes: int = Field(ge=1, le=checkins.MAX_MINUTES)
+    note: str | None = Field(None, max_length=80)  # where they're going, e.g. "Laitlum trek, back at hotel"
+
+
+class ExtendIn(BaseModel):
+    minutes: int = Field(30, ge=1, le=12 * 60)
+
+
 def chain_id(block_hash: str) -> str:
     h = block_hash[:16].upper()
     return 'TLB-' + '-'.join(h[i:i + 4] for i in range(0, 16, 4))
@@ -78,7 +93,8 @@ def profile(db, reg, t):
         latitude=st.latitude if st else None, longitude=st.longitude if st else None,
         trail=(st.trail or []) if st else [],
         risk_score=st.risk_score if st else None, risk_level=st.risk_level if st else None,
-        factors=st.factors if st else None, incidents=[incident_out(i) for i in inc])
+        factors=st.factors if st else None, incidents=[incident_out(i) for i in inc],
+        checkin=checkins.out(checkins.active(db, t.tourist_id)))
 
 
 @router.post('/register')
@@ -209,6 +225,57 @@ def location(fix: FixIn, who=Depends(traveller_light)):
     if weak:
         return {'queued': True, 'ignored': 'GPS accuracy too low', 'accuracy_m': fix.accuracy, 'counted_as_alive': True}
     return {'queued': True}
+
+
+@router.post('/me/ping', status_code=202)
+def ping(body: PingIn, who=Depends(traveller_light)):
+    """Still here, with no new location: the phone is standing still, or the page is going to / coming back from the
+    background. Keeps the watchdog from mistaking a quiet phone for a lost one."""
+    tid, status = who
+    if status != 'TRACKING':
+        raise HTTPException(409, 'tracking has not been started')
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        ingest.enqueue(dict(tid=tid, heartbeat=True, ts=now, seen=now, battery=body.battery, background=body.state == 'background'))
+    except ingest.Backpressure:
+        raise HTTPException(503, 'Server busy; retry shortly.', headers={'Retry-After': '5'})
+    return {'queued': True}
+
+
+@router.post('/me/checkin')
+def start_checkin(body: CheckInIn, who=Depends(current_traveller), db: Session = Depends(get_db)):
+    """Set a check-in time. If the traveller hasn't tapped "I'm safe" by then, the safety team is alerted."""
+    reg, t = who
+    checkins.start(db, t.tourist_id, body.minutes, body.note)
+    return profile(db, reg, t)
+
+
+def _open_checkin(db, t):
+    c = checkins.active(db, t.tourist_id)
+    if c is None:
+        raise HTTPException(404, 'No check-in timer is running.')
+    return c
+
+
+@router.post('/me/checkin/safe')
+def checkin_safe(who=Depends(current_traveller), db: Session = Depends(get_db)):
+    reg, t = who
+    checkins.close(db, _open_checkin(db, t), 'safe')
+    return profile(db, reg, t)
+
+
+@router.post('/me/checkin/extend')
+def checkin_extend(body: ExtendIn, who=Depends(current_traveller), db: Session = Depends(get_db)):
+    reg, t = who
+    checkins.extend(db, _open_checkin(db, t), body.minutes)
+    return profile(db, reg, t)
+
+
+@router.delete('/me/checkin')
+def checkin_cancel(who=Depends(current_traveller), db: Session = Depends(get_db)):
+    reg, t = who
+    checkins.close(db, _open_checkin(db, t), 'cancelled')
+    return profile(db, reg, t)
 
 
 @router.post('/me/sos')

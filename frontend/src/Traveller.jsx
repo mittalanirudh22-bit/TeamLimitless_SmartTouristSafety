@@ -1,7 +1,8 @@
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import MapView from './MapView.jsx';
 import {COLORS,request} from './api.js';
-import {FamilyShare,OfflineSos,SosDetails} from './SafetyExtras.jsx';
+import {FamilyShare,OfflineSos,SosDetails,useWakeLock} from './SafetyExtras.jsx';
+import CheckIn from './CheckIn.jsx';
 import {recall,store} from './lib.js';
 const PENDING='safetour_pending';
 
@@ -48,7 +49,7 @@ function IdCard({me,onStart,busy}){
   </div>
   <p className="muted">Anyone can check this ID is genuine at the bottom of this page. Save it; your tracking login is kept in this browser.</p>
   <button onClick={onStart} disabled={busy}>{me.status==='STOPPED'?'Resume tracking':'Start tracking'}</button>
-  <p className="muted small">Tracking uses your phone's GPS while this page is open, so keep it open and the screen on.</p>
+  <p className="muted small">Tracking uses your phone's GPS while this page is open. Safe Tour keeps your screen on while tracking, where your browser allows it.</p>
  </section>
 }
 
@@ -61,7 +62,10 @@ function demoStep(s,T){
 
 function Tracking({token,me,refresh,fences,onStop,guide}){
  const [gps,setGps]=useState('Waiting for GPS…'),[demo,setDemo]=useState(false),[note,setNote]=useState(null);
- const last=useRef(0),sent=useRef(null),pos=useRef(null),batt=useRef(null);
+ const last=useRef(0),sent=useRef(null),pos=useRef(null),batt=useRef(null),spoke=useRef(Date.now());
+ const [awake,setAwake]=useState(()=>recall('safetour_awake',true));
+ const lock=useWakeLock(awake);
+ useEffect(()=>{store('safetour_awake',awake)},[awake]);
  // Battery level travels with each fix, so if the phone goes silent the safety team can tell a dead battery from trouble.
  useEffect(()=>{let b0;navigator.getBattery?.().then(b=>{b0=b;const f=()=>{batt.current=Math.round(b.level*100)};f();b.addEventListener('levelchange',f)}).catch(()=>{});
   return()=>{try{b0&&(b0.onlevelchange=null)}catch{}}},[]);
@@ -77,7 +81,7 @@ function Tracking({token,me,refresh,fences,onStop,guide}){
   const body={latitude:lat,longitude:lon,timestamp:new Date(ts||Date.now()).toISOString(),...(accuracy!=null?{accuracy}:{}),...(batt.current!=null?{battery:batt.current}:{})};
   try{
    await flush();
-   const r=await post(body);
+   const r=await post(body);spoke.current=Date.now();
    if(r.ignored)setGps(`Weak GPS signal (±${Math.round(r.accuracy_m)} m). Location not used, but the safety team knows your phone is on.`);
   }catch(e){
    if(!e.status||e.status===503){const q=[...recall(PENDING,[]),body].slice(-300);store(PENDING,q);setGps(`Offline: ${q.length} location(s) saved on this phone, will upload when you're back online`)}
@@ -108,6 +112,18 @@ function Tracking({token,me,refresh,fences,onStop,guide}){
   return()=>navigator.geolocation.clearWatch(id);
  },[demo,send]);
  useEffect(()=>{const id=setInterval(refresh,3000);return()=>clearInterval(id)},[refresh]);
+ // Still-here pings. A phone standing still can go minutes without a new GPS fix, and a locked phone stops the page
+ // altogether: say so on the way out, so the safety team sees "in background" rather than "no signal".
+ const ping=useCallback(state=>{spoke.current=Date.now();
+  return fetch('/api/travellers/me/ping',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','X-Tracking-Token':token},
+   body:JSON.stringify({state,...(batt.current!=null?{battery:batt.current}:{})})}).catch(()=>{})},[token]);
+ useEffect(()=>{
+  const id=setInterval(()=>{if(document.visibilityState==='visible'&&Date.now()-spoke.current>=30000)ping('foreground')},10000);
+  const vis=()=>{if(document.visibilityState==='hidden'){ping('background');return}
+   ping('foreground');flush();refresh()};
+  document.addEventListener('visibilitychange',vis);
+  return()=>{clearInterval(id);document.removeEventListener('visibilitychange',vis)};
+ },[ping,flush,refresh]);
  const sos=async()=>{
   if(me.latitude==null){setNote('No location yet — wait for a GPS fix, then press SOS.');return}
   if(!confirm('Send an SOS alert to safety operators with your current location?'))return;
@@ -131,9 +147,14 @@ function Tracking({token,me,refresh,fences,onStop,guide}){
    {note&&<p className="note">{note}</p>}
    {me.incidents?.some(i=>i.incident_type==='SOS')&&<SosDetails token={token} onSent={refresh}/>}
    <OfflineSos me={me}/>
+   <label className="check"><input type="checkbox" checked={awake} onChange={e=>setAwake(e.target.checked)}/><span>Keep the screen on while tracking
+    {lock==='on'&&<small> Your screen stays on while this page is open.</small>}
+    {lock==='unsupported'&&<small> This browser can't keep the screen on. Keep this page open, or set a check-in time below.</small>}
+    {lock==='off'&&<small> Your phone didn't allow it (battery saver may be on).</small>}</span></label>
    <label className="check"><input type="checkbox" checked={demo} onChange={e=>setDemo(e.target.checked)}/><span>Use demo movement (simulated walk, for testing without GPS)</span></label>
    <button className="ghost" onClick={onStop}>Stop tracking</button>
-   <p className="muted small">Going to sleep or switching your phone off? Stop tracking first. If your phone goes silent while tracking is on, the safety team is alerted after a few minutes, sooner in a risky zone or at night.</p>
+   <p className="muted small">A browser can't track a locked phone. If you lock it or switch apps, the safety team sees "in background" and only raises an alert after 15 to 30 minutes. For a trek or a late night out, set a check-in time below.</p>
+   <p className="muted small">Going to sleep or switching your phone off? Stop tracking first. If your phone goes silent without warning, the safety team is alerted after a few minutes, sooner in a risky zone or at night.</p>
    <p className="muted small">Emergency contact: {me.emergency_name} · {me.emergency_phone}</p>
   </section>
  </div>
@@ -174,6 +195,7 @@ export default function Traveller({guide}){
   {session&&!me&&<p className="muted">Loading…</p>}
   {me&&me.status==='TRACKING'?<Tracking token={token} me={me} refresh={refresh} fences={fences} guide={guide} onStop={()=>act('stop')}/>
    :me&&<IdCard me={me} busy={busy} onStart={()=>act('start')}/>}
+  {me&&<CheckIn token={token} me={me} onChange={setMe} refresh={refresh}/>}
   {me&&<FamilyShare token={token} me={me}/>}
   <Verify/>
  </section>

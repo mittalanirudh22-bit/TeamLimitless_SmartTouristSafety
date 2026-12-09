@@ -2,6 +2,30 @@ import React, {useEffect, useRef, useState} from 'react';
 import {request} from './api.js';
 import {recall, store} from './lib.js';
 
+/** Keep the screen on while tracking, so the browser keeps reading GPS. The browser drops the lock whenever the page
+ *  is hidden, so it is taken again each time the page comes back. Returns 'on', 'off', 'unsupported' or null (disabled). */
+export function useWakeLock(enabled) {
+  const [state, setState] = useState(null);
+  useEffect(() => {
+    if (!enabled) { setState(null); return; }
+    if (!('wakeLock' in navigator)) { setState('unsupported'); return; }
+    let lock = null, live = true;
+    const take = async () => {
+      if (document.visibilityState !== 'visible' || (lock && !lock.released)) return;
+      try {
+        lock = await navigator.wakeLock.request('screen');
+        if (live) setState('on');
+        // Hiding the page releases the lock too; that's expected and it comes back with the page, so don't report it.
+        lock.addEventListener('release', () => live && document.visibilityState === 'visible' && setState('off'));
+      } catch { if (live) setState('off'); }  // e.g. battery saver on
+    };
+    take();
+    document.addEventListener('visibilitychange', take);
+    return () => { live = false; document.removeEventListener('visibilitychange', take); lock?.release().catch(() => {}); };
+  }, [enabled]);
+  return state;
+}
+
 /** sms: link with a ready-written SOS. Works with no mobile data, as long as there is phone signal. */
 export function smsSos(me) {
   const where = me.latitude != null ? ` My location: https://maps.google.com/?q=${me.latitude.toFixed(5)},${me.longitude.toFixed(5)}` : '';

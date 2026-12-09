@@ -556,3 +556,100 @@ def test_family_share_link(client):
     for _ in range(5):
         client.post('/api/travellers/me/share', headers=h, json={'hours': 2})
     assert client.post('/api/travellers/me/share', headers=h, json={'hours': 2}).status_code == 409
+
+
+def test_checkin_timer_alerts_when_missed_and_closes_when_answered(client):
+    """'Back at the hotel by 7': no answer by then (plus grace) alerts the safety team, even with tracking off."""
+    from datetime import datetime, timedelta, timezone
+    from backend import checkins
+    from backend.database import SessionLocal
+
+    def check(after):
+        with SessionLocal() as db:
+            return {o['tourist_id']: o for o in checkins.check(db, datetime.now(timezone.utc) + after)}
+
+    def missed(tid):
+        return [i for i in client.get('/api/incidents', headers=OPS).json()
+                if i['tourist_id'] == tid and i['incident_type'] == 'CHECKIN_MISSED' and i['status'] != 'RESOLVED']
+
+    tid, h = _tracked(client, 'shillong')
+    client.post('/api/travellers/me/location', headers=h, json={'latitude': 25.4680, 'longitude': 91.9300, 'battery': 55})
+    assert ingest.wait_idle()
+    assert client.get('/api/travellers/me', headers=h).json()['checkin'] is None
+    assert client.post('/api/travellers/me/checkin', headers=h, json={'minutes': 0}).status_code == 422
+    me = client.post('/api/travellers/me/checkin', headers=h, json={'minutes': 30, 'note': 'Laitlum trek, back at hotel'}).json()
+    assert me['checkin']['note'] == 'Laitlum trek, back at hotel' and not me['checkin']['overdue']
+
+    grace = timedelta(seconds=checkins.GRACE_S)
+    assert tid not in check(timedelta(minutes=29))
+    assert tid not in check(timedelta(minutes=30) + grace - timedelta(seconds=5))  # late, but still within the grace period
+    hit = check(timedelta(minutes=30) + grace + timedelta(seconds=5))[tid]
+    assert 'Missed check-in' in hit['description'] and 'Laitlum trek' in hit['description']
+    assert 'Battery 55%' in hit['description'] and '25.46800' in hit['description']
+    assert tid not in check(timedelta(minutes=40))  # one alert per missed check-in
+    assert len(missed(tid)) == 1
+
+    me = client.get('/api/travellers/me', headers=h).json()
+    assert me['checkin']['alerted'] and any(i['incident_type'] == 'CHECKIN_MISSED' for i in me['incidents'])
+    token = client.post('/api/travellers/me/share', headers=h, json={'hours': 1}).json()['token']
+    assert client.get(f'/api/share/{token}').json()['checkin']['alerted']  # family can see it too
+    row = {t['tourist_id']: t for t in client.get('/api/tourists?city=shillong', headers=OPS).json()}[tid]
+    assert row['checkin']['alerted'] and row['battery'] == 55
+
+    me = client.post('/api/travellers/me/checkin/safe', headers=h).json()
+    assert me['checkin'] is None and not missed(tid)  # answering closes the incident
+    assert client.post('/api/travellers/me/checkin/safe', headers=h).status_code == 404
+
+    # extending after an alert also counts as an answer, and the timer can alert again at the new time
+    client.post('/api/travellers/me/checkin', headers=h, json={'minutes': 1})
+    assert tid in check(timedelta(minutes=1) + grace + timedelta(seconds=5))
+    me = client.post('/api/travellers/me/checkin/extend', headers=h, json={'minutes': 30}).json()
+    assert not me['checkin']['alerted'] and not missed(tid)
+    assert tid not in check(timedelta(minutes=20))
+    assert tid in check(timedelta(minutes=31) + grace + timedelta(seconds=5))
+    client.delete('/api/travellers/me/checkin', headers=h)
+    assert not missed(tid)
+
+    # no tracking at all: the check-in still alerts, from the server alone
+    r = client.post('/api/travellers/register', json={**BODY, 'city': 'shillong'}).json()
+    h2 = {'X-Tracking-Token': r['tracking_token']}
+    client.post('/api/travellers/me/checkin', headers=h2, json={'minutes': 5, 'note': 'Double root bridge'})
+    hit = check(timedelta(minutes=5) + grace + timedelta(seconds=5))[r['tourist_id']]
+    assert 'Live tracking is off' in hit['description']
+    assert client.get('/api/ledger/verify').json()['valid']
+
+
+def test_locked_phone_shows_in_background_and_alerts_later(client):
+    """A browser can't track a locked phone. The page says so as it goes, so that is not mistaken for a lost phone."""
+    from datetime import datetime, timedelta, timezone
+    from backend import watchdog
+    from backend.database import SessionLocal
+    noon = datetime(2026, 11, 2, 6, 30, tzinfo=timezone.utc)  # 12:00 in Shillong
+    quiet, hq = _tracked(client, 'shillong')
+    locked, hl = _tracked(client, 'shillong')
+    for h in (hq, hl):  # Ward's Lake, a calm zone
+        client.post('/api/travellers/me/location', headers=h, json={'latitude': 25.5762, 'longitude': 91.8856, 'timestamp': noon.isoformat()})
+    assert ingest.wait_idle()
+    assert client.post('/api/travellers/me/ping', headers=hl, json={'state': 'background', 'battery': 33}).status_code == 202
+    assert ingest.wait_idle()
+    rows = {t['tourist_id']: t for t in client.get('/api/tourists?city=shillong', headers=OPS).json()}
+    assert rows[locked]['signal'] == 'BACKGROUND' and rows[locked]['battery'] == 33 and rows[quiet]['signal'] == 'LIVE'
+
+    def check(minutes):
+        with SessionLocal() as db:
+            return {o['tourist_id']: o for o in watchdog.check(db, datetime.now(timezone.utc) + timedelta(minutes=minutes))}
+    first = check(20)
+    assert quiet in first and locked not in first  # 20 min silent with no warning: alert; locked phone: not yet
+    later = check(31)
+    assert 'background' in later[locked]['description'] and 'Battery 33%' in later[locked]['description']
+
+    # opening the page again clears "in background" and closes the alert
+    client.post('/api/travellers/me/ping', headers=hl, json={'state': 'foreground'})
+    assert ingest.wait_idle()
+    rows = {t['tourist_id']: t for t in client.get('/api/tourists?city=shillong', headers=OPS).json()}
+    assert rows[locked]['signal'] == 'LIVE'
+    assert not [i for i in client.get('/api/incidents', headers=OPS).json()
+                if i['tourist_id'] == locked and i['incident_type'] == 'SIGNAL_LOST' and i['status'] != 'RESOLVED']
+    stopped = client.post('/api/travellers/me/stop', headers=hl).json()
+    assert stopped['status'] == 'STOPPED'
+    assert client.post('/api/travellers/me/ping', headers=hl, json={}).status_code == 409
